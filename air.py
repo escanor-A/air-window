@@ -1,12 +1,19 @@
-"""When the air in your city is cleanest today, from the forecast of particles.
+"""When the air in your city is cleanest today, and whether to open the window.
 
 The Open-Meteo air quality API publishes hourly PM2.5, PM10 and dust from the
-CAMS model. This reads a week of it plus two days ahead, and answers one
-question: which hours today have the least fine dust in them, and how does
-today compare with the week around it.
+CAMS model. The Open-Meteo forecast API publishes hourly temperature and UV
+index, the day's sunrise and sunset, and the local clock. This reads a week of
+the particles and two days of the weather, and answers one question: is there
+a stretch today when the air is clean and the sun is mild enough to open the
+window, and when is it.
 
     python air.py --lat 30.06 --lon 31.25
-    python air.py --lat 29.31 --lon 30.84 --hours 2 --json
+    python air.py --city fayoum --brief
+    python air.py --city alexandria --hours 2 --json
+
+The recommendation comes from three thresholds written in this file and
+changeable from the command line. They are rough estimates of "worth opening
+the window", not a health standard and not medical advice.
 """
 
 import argparse
@@ -15,7 +22,12 @@ import urllib.parse
 import urllib.request
 from datetime import date
 
-API = "https://air-quality-api.open-meteo.com/v1/air-quality"
+AIR_API = "https://air-quality-api.open-meteo.com/v1/air-quality"
+WEATHER_API = "https://api.open-meteo.com/v1/forecast"
+
+# The APIs are asked for local times in this zone, so the hours the program
+# compares are the hours on the wall in Egypt, not UTC.
+TIMEZONE = "Africa/Cairo"
 
 # The 27 governorates of Egypt, with the coordinates of each capital city.
 # Coordinates are city centres from OpenStreetMap (Nominatim), rounded to two
@@ -51,6 +63,18 @@ CITIES = {
     "matrouh": (31.35, 27.24),        # Marsa Matruh
 }
 
+# Defaults for the three rules, in the units the APIs report: micrograms per
+# cubic metre for the particles, a plain number for the UV index. These are
+# the author's estimates of "worth opening the window" and every one of them
+# can be changed with a flag. They are not health standards: the WHO global
+# air quality guidelines set 24-hour guideline values for both particles, and
+# both are stricter than these two. Read them at who.int before treating any
+# number here as a limit worth keeping.
+PM25_MAX = 25.0
+PM10_MAX = 50.0
+UV_MAX = 5.0
+
+ARABIC_DIGITS = str.maketrans("0123456789", "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669")
 
 
 def resolve_location(city, lat, lon):
@@ -87,12 +111,12 @@ def hourly_series(lat, lon, past_days=7, forecast_days=2):
             "latitude": lat,
             "longitude": lon,
             "hourly": "pm2_5,pm10,dust",
-            "timezone": "Africa/Cairo",
+            "timezone": TIMEZONE,
             "past_days": past_days,
             "forecast_days": forecast_days,
         }
     )
-    data = fetch_json("{}?{}".format(API, query))
+    data = fetch_json("{}?{}".format(AIR_API, query))
     hourly = data["hourly"]
     rows = []
     for stamp, pm25, pm10, dust in zip(
@@ -106,6 +130,55 @@ def hourly_series(lat, lon, past_days=7, forecast_days=2):
                 "dust": dust if dust is not None else 0.0,
             }
         )
+    return rows
+
+
+def weather_series(lat, lon, forecast_days=2):
+    """Hourly temperature and UV index, today's sun, and the local clock.
+
+    Returns (hours, sun, now). `hours` maps an ISO hour to its temperature and
+    UV index, `sun` holds the day's sunrise and sunset, and `now` is the
+    location's current local time as the API reports it -- which is also how
+    the program knows which hours of today are still ahead of you.
+    """
+    query = urllib.parse.urlencode(
+        {
+            "latitude": lat,
+            "longitude": lon,
+            "hourly": "temperature_2m,uv_index",
+            "daily": "sunrise,sunset",
+            "current": "temperature_2m,uv_index",
+            "timezone": TIMEZONE,
+            "forecast_days": forecast_days,
+        }
+    )
+    data = fetch_json("{}?{}".format(WEATHER_API, query))
+    hourly = data["hourly"]
+    hours = {}
+    for stamp, temperature, uv in zip(
+        hourly["time"], hourly["temperature_2m"], hourly["uv_index"]
+    ):
+        hours[stamp] = {"temperature": temperature, "uv": uv}
+    daily = data.get("daily") or {}
+    sun = {
+        "sunrise": (daily.get("sunrise") or [None])[0],
+        "sunset": (daily.get("sunset") or [None])[0],
+    }
+    now = (data.get("current") or {}).get("time")
+    return hours, sun, now
+
+
+def add_weather(rows, hours):
+    """Attach temperature and UV index to the air rows, matched by hour.
+
+    A missing hour keeps None for both, and None UV is treated later as "not
+    known", never as clean sun: the tool does not claim the sun is mild when
+    it has no UV reading.
+    """
+    for row in rows:
+        extra = hours.get(row["time"]) or {}
+        row["temperature"] = extra.get("temperature")
+        row["uv"] = extra.get("uv")
     return rows
 
 
@@ -147,32 +220,243 @@ def comparison(today_value, baseline_value):
     return (today_value - baseline_value) / baseline_value * 100.0
 
 
+def air_ok(row, pm25_max, pm10_max):
+    """True when both particle readings are at or under their limits."""
+    return row["pm2_5"] <= pm25_max and row["pm10"] <= pm10_max
+
+
+def sun_ok(row, uv_max):
+    """True when the UV index is at or under its limit.
+
+    An hour with no UV reading counts as not known, so it never passes.
+    """
+    uv = row.get("uv")
+    return uv is not None and uv <= uv_max
+
+
+def best_block(rows, length, pm25_max, pm10_max, uv_max):
+    """The cleanest run of hours that is fit for an open window.
+
+    A run is the consecutive acceptable hours starting at one hour, cut at
+    `length` hours or at the first unacceptable hour, whichever comes first.
+    The lowest mean PM2.5 wins and ties go to the earliest run, so the answer
+    is stable. Returns (start, end) indices, or (None, None) when no hour in
+    the list is fit.
+    """
+    if length < 1:
+        raise ValueError("block length must be at least one hour")
+    best = None
+    for start in range(len(rows)):
+        end = start
+        while (
+            end < len(rows)
+            and end - start < length
+            and air_ok(rows[end], pm25_max, pm10_max)
+            and sun_ok(rows[end], uv_max)
+        ):
+            end += 1
+        if end == start:
+            continue
+        value = mean([row["pm2_5"] for row in rows[start:end]])
+        if best is None or value < best[0]:
+            best = (value, start, end)
+    if best is None:
+        return None, None
+    return best[1], best[2]
+
+
+def ar_number(value):
+    """A number with the Arabic-Indic digits Egyptians read, as a string."""
+    return str(value).translate(ARABIC_DIGITS)
+
+
+def ar_clock(hour):
+    """An hour of the day the way it is said in Egypt, as (number, part of day).
+
+    Sixteen becomes ("4", "بعد الضهر"); one in the morning becomes ("1", "الصبح").
+    """
+    hour = hour % 24
+    if hour == 0:
+        return ar_number(12), "بالليل"
+    if hour < 5:
+        return ar_number(hour), "بعد نص الليل"
+    if hour < 12:
+        return ar_number(hour), "الصبح"
+    if hour == 12:
+        return ar_number(12), "الضهر"
+    if hour < 17:
+        return ar_number(hour - 12), "بعد الضهر"
+    return ar_number(hour - 12), "بالليل"
+
+
+def window_phrase(start_hour, end_hour):
+    """A run of hours as one phrase: "من ٤ لـ٦ بعد الضهر".
+
+    The end hour is the last hour inside the run, not the hour after it. The
+    part of the day is said once, taken from the first hour, unless the run
+    crosses noon or midnight and both halves need naming.
+    """
+    first, first_part = ar_clock(start_hour)
+    last, last_part = ar_clock(end_hour)
+    start_hour = start_hour % 24
+    end_hour = end_hour % 24
+    if start_hour == end_hour:
+        return "الساعة {} {}".format(first, first_part)
+    crosses = (start_hour < 12) != (end_hour < 12)
+    if not crosses:
+        return "من {} لـ{} {}".format(first, last, first_part)
+    return "من {} {} لـ{} {}".format(first, first_part, last, last_part)
+
+
+def recommend(rows, length, pm25_max, pm10_max, uv_max, span="day"):
+    """One short line in Egyptian Arabic: open now or later, wait, or don't.
+
+    Three outcomes, checked in this order:
+
+    * a fit stretch exists -- the air is under both particle limits and the UV
+      index is under its limit -- so the window can be opened then;
+    * the air is fine at some hour but the sun is not, so wait for the UV to
+      drop, and say so when the air is expected to turn bad by then;
+    * the air never gets under the limits, so the answer is no.
+
+    `span` says what the hours cover: "day" for the whole of today, "rest" for
+    the hours still ahead, so the "no" line does not call a whole day bad when
+    only the evening is.
+
+    Returns a dict with the action, the line, and the hours when there are any.
+    """
+    start, end = best_block(rows, length, pm25_max, pm10_max, uv_max)
+    if start is not None:
+        block = rows[start:end]
+        peak_uv = max(row.get("uv") or 0.0 for row in block)
+        if mean([row["pm2_5"] for row in block]) <= pm25_max / 2.0:
+            air = "الهوا نضيف"
+        else:
+            air = "الهوا مقبول"
+        first = int(block[0]["time"][11:13])
+        last = int(block[-1]["time"][11:13])
+        phrase = window_phrase(first, last)
+        if peak_uv <= 0.0:
+            line = "افتح الشباك: أيوه — {} {}".format(air, phrase)
+        else:
+            sun = "الشمس خفيفة" if peak_uv <= 2.0 else "الشمس معتدلة"
+            line = "افتح الشباك: أيوه — {} و{} {}".format(air, sun, phrase)
+        return {
+            "action": "open",
+            "line": line,
+            "from": block[0]["time"],
+            "to": block[-1]["time"],
+            "peak_uv": round(peak_uv, 1),
+        }
+
+    first_air = None
+    for index, row in enumerate(rows):
+        if air_ok(row, pm25_max, pm10_max):
+            first_air = index
+            break
+    if first_air is None:
+        if span == "rest":
+            line = "لأ — الهوا وحش لباقي النهار"
+        else:
+            line = "لأ — الهوا وحش النهاردة"
+        return {
+            "action": "no",
+            "line": line,
+            "from": None,
+            "to": None,
+            "peak_uv": None,
+        }
+
+    drop = None
+    for index in range(first_air, len(rows)):
+        uv = rows[index].get("uv")
+        if uv is not None and uv <= uv_max:
+            drop = index
+            break
+    if drop is None:
+        return {
+            "action": "wait",
+            "line": "استنى — الشمس حارقة لباقي النهار",
+            "from": None,
+            "to": None,
+            "peak_uv": None,
+        }
+
+    hour = int(rows[drop]["time"][11:13])
+    number, part = ar_clock(hour)
+    when = "{} {}".format(number, part)
+    if air_ok(rows[drop], pm25_max, pm10_max):
+        line = "استنى — الشمس حارقة لحد {}".format(when)
+    else:
+        line = "استنى — الشمس حارقة لحد {}، والهوا بعدها مش نضيف".format(when)
+    return {
+        "action": "wait",
+        "line": line,
+        "from": None,
+        "to": None,
+        "peak_uv": None,
+    }
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Cleanest hours of air today, from the particle forecast.")
+    parser = argparse.ArgumentParser(
+        description="Cleanest hours of air today, the sun over them, and one line saying whether to open the window."
+    )
     parser.add_argument("--city", default="cairo",
                         help="governorate name from the built-in list (default: cairo)")
     parser.add_argument("--lat", type=float, help="latitude, overrides --city")
     parser.add_argument("--lon", type=float, help="longitude, overrides --city")
-    parser.add_argument("--hours", type=int, default=3, help="length of the clean window (default 3)")
+    parser.add_argument("--hours", type=int, default=3,
+                        help="length of the recommended window in hours (default 3)")
+    parser.add_argument("--pm25-max", type=float, default=PM25_MAX,
+                        help="PM2.5 above which the air is not fit to open the window, ug/m3 (default {})".format(PM25_MAX))
+    parser.add_argument("--pm10-max", type=float, default=PM10_MAX,
+                        help="PM10 above which the air is not fit to open the window, ug/m3 (default {})".format(PM10_MAX))
+    parser.add_argument("--uv-max", type=float, default=UV_MAX,
+                        help="UV index above which the sun is too harsh, (default {})".format(UV_MAX))
+    parser.add_argument("--whole-day", action="store_true",
+                        help="judge the whole day, including the hours that already passed")
+    parser.add_argument("--brief", action="store_true",
+                        help="print only the recommendation line, for a notification")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     args = parser.parse_args()
 
     if not 1 <= args.hours <= 12:
         raise SystemExit("--hours must be between 1 and 12")
+    for name, value in (("--pm25-max", args.pm25_max), ("--pm10-max", args.pm10_max), ("--uv-max", args.uv_max)):
+        if value < 0:
+            raise SystemExit("{} must not be negative".format(name))
 
     lat, lon, city = resolve_location(args.city, args.lat, args.lon)
     rows = hourly_series(lat, lon)
-    today = date.today().isoformat()
+    try:
+        weather_hours, sun, now = weather_series(lat, lon)
+    except Exception as error:
+        raise SystemExit("the weather forecast is unavailable: {}".format(error))
+    add_weather(rows, weather_hours)
+
+    today = (now or date.today().isoformat())[:10]
     today_rows = [row for row in rows if row["time"].startswith(today)]
     earlier = [row for row in rows if row["time"][:10] < today]
     if not today_rows:
         raise SystemExit("the forecast returned nothing for today")
+
+    whole_day = args.whole_day or not now
+    if whole_day:
+        candidates = today_rows
+    else:
+        current_hour = now[:13] + ":00"
+        candidates = [row for row in today_rows if row["time"] >= current_hour]
 
     window_start, window_value = cleanest_window(today_rows, args.hours)
     worst_time, worst_value = worst_hour(today_rows)
     today_mean = mean([row["pm2_5"] for row in today_rows])
     baseline = mean([row["pm2_5"] for row in earlier]) if earlier else 0.0
     change = comparison(today_mean, baseline)
+    verdict = recommend(
+        candidates, args.hours, args.pm25_max, args.pm10_max, args.uv_max,
+        span="day" if whole_day else "rest",
+    )
 
     result = {
         "city": city,
@@ -189,18 +473,40 @@ def main():
         "change_percent": None if change is None else round(change, 1),
         "today_max_pm10": round(max(row["pm10"] for row in today_rows), 1),
         "today_max_dust": round(max(row["dust"] for row in today_rows), 1),
+        "sunrise": sun["sunrise"],
+        "sunset": sun["sunset"],
+        "recommendation": verdict,
+        "thresholds": {
+            "pm2_5_max": args.pm25_max,
+            "pm10_max": args.pm10_max,
+            "uv_max": args.uv_max,
+        },
+        "judged_from": candidates[0]["time"] if candidates else None,
         "hours": [
-            {"time": row["time"][11:16], "pm2_5": row["pm2_5"], "pm10": row["pm10"], "dust": row["dust"]}
+            {
+                "time": row["time"][11:16],
+                "pm2_5": row["pm2_5"],
+                "pm10": row["pm10"],
+                "dust": row["dust"],
+                "uv": row["uv"],
+                "temperature": row["temperature"],
+            }
             for row in today_rows
         ],
     }
+
+    if args.brief:
+        print(verdict["line"])
+        return
 
     if args.json:
         print(json.dumps(result, indent=2))
         return
 
     label = city.title() if city else "{:.2f}, {:.2f}".format(lat, lon)
-    print("PM2.5 in the air today, {} ({})".format(label, today))
+    print("Air and sun today, {} ({})".format(label, today))
+    print()
+    print("  " + verdict["line"])
     print()
     print("  cleanest {} hours   from {}   average {:.1f} ug/m3".format(
         args.hours, (window_start or "")[11:16], window_value))
@@ -210,12 +516,18 @@ def main():
         print("  the week before     {:.1f} ug/m3  (today is {:+.0f}%)".format(baseline, change))
     print("  worst PM10 {:.1f} ug/m3, worst dust {:.1f} ug/m3".format(
         result["today_max_pm10"], result["today_max_dust"]))
+    print("  sunrise {}   sunset {}".format((sun["sunrise"] or "?")[11:16], (sun["sunset"] or "?")[11:16]))
+    print("  rules: PM2.5 <= {} ug/m3, PM10 <= {} ug/m3, UV <= {}".format(
+        args.pm25_max, args.pm10_max, args.uv_max))
     print()
-    print("Hourly PM2.5, every third hour:")
+    print("Hourly, every third hour:")
     for row in today_rows[::3]:
-        print("  {:<6}{:>8.1f}".format(row["time"][11:16], row["pm2_5"]))
+        temperature = "-" if row["temperature"] is None else "{:.0f}".format(row["temperature"])
+        print("  {:<6} PM2.5 {:>6.1f}  PM10 {:>6.1f}  UV {:>4.1f}  {:>4} C".format(
+            row["time"][11:16], row["pm2_5"], row["pm10"], row["uv"] or 0.0, temperature))
     print()
     print("A model forecast for a grid cell, not a measurement at your window.")
+    print("The thresholds are the author's estimates, not a health standard or medical advice.")
 
 
 if __name__ == "__main__":

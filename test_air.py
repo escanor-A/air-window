@@ -5,7 +5,7 @@
 
 import unittest
 
-from air import cleanest_window, comparison, mean, worst_hour
+from air import CITIES, cleanest_window, comparison, mean, resolve_location, worst_hour
 
 
 def rows(values, key="pm2_5"):
@@ -59,6 +59,29 @@ class ComparisonTests(unittest.TestCase):
 
     def test_zero_baseline_has_no_percentage(self):
         self.assertIsNone(comparison(80, 0))
+
+
+class LocationTests(unittest.TestCase):
+    def test_the_whole_country_is_there(self):
+        self.assertEqual(len(CITIES), 27)
+
+    def test_known_city_is_case_insensitive(self):
+        lat, lon, name = resolve_location("Fayoum", None, None)
+        self.assertEqual(name, "fayoum")
+        self.assertAlmostEqual(lat, 29.31)
+
+    def test_coordinates_win_over_the_city(self):
+        lat, lon, name = resolve_location("cairo", 24.09, 32.90)
+        self.assertIsNone(name)
+        self.assertAlmostEqual(lat, 24.09)
+
+    def test_half_a_coordinate_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            resolve_location("cairo", 30.0, None)
+
+    def test_unknown_city_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            resolve_location("atlantis", None, None)
 
 
 if __name__ == "__main__":

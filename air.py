@@ -17,6 +17,61 @@ from datetime import date
 
 API = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
+# The 27 governorates of Egypt, with the coordinates of each capital city.
+# Coordinates are city centres from OpenStreetMap (Nominatim), rounded to two
+# decimals and checked on 2026-12-20. Any other place on earth works through
+# --lat and --lon, so this table is a shortcut, not a limit.
+CITIES = {
+    "cairo": (30.04, 31.24),
+    "giza": (29.99, 31.21),
+    "alexandria": (31.20, 29.90),
+    "dakahlia": (31.04, 31.39),       # Mansoura
+    "sharqia": (30.59, 31.50),        # Zagazig
+    "qalyubia": (30.46, 31.18),       # Banha
+    "kafr el sheikh": (31.38, 30.85),
+    "gharbia": (30.78, 31.00),        # Tanta
+    "monufia": (30.55, 31.01),        # Shebin El Kom
+    "beheira": (31.04, 30.47),        # Damanhour
+    "damietta": (31.42, 31.82),
+    "port said": (31.26, 32.31),
+    "ismailia": (30.60, 32.28),
+    "suez": (29.97, 32.54),
+    "north sinai": (31.12, 33.80),    # Arish
+    "south sinai": (28.24, 33.62),    # El Tor
+    "fayoum": (29.31, 30.84),
+    "beni suef": (28.84, 30.85),
+    "minya": (28.21, 30.91),
+    "asyut": (27.18, 31.19),
+    "sohag": (26.76, 32.09),
+    "qena": (26.24, 32.91),
+    "luxor": (25.70, 32.65),
+    "aswan": (24.09, 32.90),
+    "red sea": (27.22, 33.83),        # Hurghada
+    "new valley": (25.45, 30.54),     # Kharga
+    "matrouh": (31.35, 27.24),        # Marsa Matruh
+}
+
+
+
+def resolve_location(city, lat, lon):
+    """Coordinates from --lat/--lon when given, otherwise from the city name.
+
+    Returns (lat, lon, name), where name is None for a bare coordinate.
+    """
+    if lat is not None and lon is not None:
+        return lat, lon, None
+    if lat is not None or lon is not None:
+        raise SystemExit("give both --lat and --lon, or neither")
+    key = " ".join(city.lower().split())
+    if key not in CITIES:
+        raise SystemExit(
+            "unknown city {!r}. Choose one of: {} -- or pass --lat and --lon.".format(
+                city, ", ".join(sorted(CITIES))
+            )
+        )
+    latitude, longitude = CITIES[key]
+    return latitude, longitude, key
+
 
 def fetch_json(url, timeout=30):
     """GET a URL and return the decoded JSON body."""
@@ -94,8 +149,10 @@ def comparison(today_value, baseline_value):
 
 def main():
     parser = argparse.ArgumentParser(description="Cleanest hours of air today, from the particle forecast.")
-    parser.add_argument("--lat", type=float, required=True, help="latitude")
-    parser.add_argument("--lon", type=float, required=True, help="longitude")
+    parser.add_argument("--city", default="cairo",
+                        help="governorate name from the built-in list (default: cairo)")
+    parser.add_argument("--lat", type=float, help="latitude, overrides --city")
+    parser.add_argument("--lon", type=float, help="longitude, overrides --city")
     parser.add_argument("--hours", type=int, default=3, help="length of the clean window (default 3)")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     args = parser.parse_args()
@@ -103,7 +160,8 @@ def main():
     if not 1 <= args.hours <= 12:
         raise SystemExit("--hours must be between 1 and 12")
 
-    rows = hourly_series(args.lat, args.lon)
+    lat, lon, city = resolve_location(args.city, args.lat, args.lon)
+    rows = hourly_series(lat, lon)
     today = date.today().isoformat()
     today_rows = [row for row in rows if row["time"].startswith(today)]
     earlier = [row for row in rows if row["time"][:10] < today]
@@ -117,8 +175,9 @@ def main():
     change = comparison(today_mean, baseline)
 
     result = {
-        "latitude": args.lat,
-        "longitude": args.lon,
+        "city": city,
+        "latitude": lat,
+        "longitude": lon,
         "date": today,
         "window_hours": args.hours,
         "cleanest_window_start": window_start,
@@ -140,7 +199,8 @@ def main():
         print(json.dumps(result, indent=2))
         return
 
-    print("PM2.5 in the air today ({})".format(today))
+    label = city.title() if city else "{:.2f}, {:.2f}".format(lat, lon)
+    print("PM2.5 in the air today, {} ({})".format(label, today))
     print()
     print("  cleanest {} hours   from {}   average {:.1f} ug/m3".format(
         args.hours, (window_start or "")[11:16], window_value))

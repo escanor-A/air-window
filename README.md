@@ -3,11 +3,11 @@
 When the air in your city is cleanest today, and how today compares with the week around it.
 
 ```bash
-python air.py --lat 30.06 --lon 31.25
+python air.py --city cairo
 ```
 
 ```
-PM2.5 in the air today (2026-12-20)
+PM2.5 in the air today, Cairo (2026-12-20)
 
   cleanest 3 hours   from 12:00   average 16.1 ug/m3
   worst hour          20:00      105.4 ug/m3
@@ -31,6 +31,33 @@ Hourly PM2.5, every third hour:
 In Egypt the air changes a lot inside one day. Traffic builds in the evening, a dust episode pushes PM10 up for a few hours, and the difference between noon and nine at night can be a factor of five. People with asthma or allergies, parents with a pram, and anyone planning to air out a flat all make the same decision with no information: now or later?
 
 Weather apps show temperature and wind. They rarely show particles, and when they do it is one number for the whole day. This tool gives the shape of the day and names the cleanest stretch of it.
+
+## Cities
+
+All 27 governorates of Egypt are built in, by name, and `cairo` is the default:
+
+```bash
+python air.py --city fayoum
+python air.py --city "port said"
+python air.py --city alexandria --hours 2
+```
+
+```
+cairo  giza  alexandria  dakahlia (Mansoura)  sharqia (Zagazig)  qalyubia (Banha)
+kafr el sheikh  gharbia (Tanta)  monufia (Shebin El Kom)  beheira (Damanhour)
+damietta  port said  ismailia  suez  north sinai (Arish)  south sinai (El Tor)
+fayoum  beni suef  minya  asyut  sohag  qena  luxor  aswan
+red sea (Hurghada)  new valley (Kharga)  matrouh (Marsa Matruh)
+```
+
+Each entry is the capital city's centre, from OpenStreetMap (Nominatim), rounded to two decimals and checked on 2026-12-20. An unknown name stops the program and prints the list.
+
+The table is a shortcut, not a limit: any point on earth works through coordinates, which override the city:
+
+```bash
+python air.py --lat 51.51 --lon -0.13    # London
+python air.py --lat 24.71 --lon 46.68    # Riyadh
+```
 
 ## What it does
 
@@ -74,9 +101,11 @@ Python 3.8 or newer, no packages.
 ```bash
 git clone https://github.com/escanor-A/air-window.git
 cd air-window
-python air.py --lat 30.06 --lon 31.25
-python air.py --lat 29.31 --lon 30.84 --hours 2
-python air.py --lat 30.06 --lon 31.25 --json
+python air.py                       # Cairo
+python air.py --city fayoum
+python air.py --city alexandria --hours 2
+python air.py --city cairo --json
+python air.py --lat 51.51 --lon -0.13    # anywhere else, by coordinates
 ```
 
 Coordinates can be copied from any map by right-clicking a point, in `lat,lon` order.
@@ -87,12 +116,12 @@ Coordinates can be copied from any map by right-clicking a point, in `lat,lon` o
 python -m unittest -v test_air
 ```
 
-The tests cover the average, the window search (including ties and a series shorter than the window), the worst hour, and the comparison in both directions. They need no network.
+The tests cover the average, the window search (including ties and a series shorter than the window), the worst hour, the comparison in both directions, and the city table: 27 entries, case-insensitive lookup, coordinates overriding a city name, and the two rejected inputs. They need no network.
 
 ## Layout
 
 ```
-air.py        fetch the particles, find the clean window, compare with the week
+air.py        the 27-governorate table, the fetch, the clean window, the comparison
 test_air.py   unit tests for the window and comparison maths
 ```
 

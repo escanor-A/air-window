@@ -62,7 +62,7 @@ The line answers three questions in order:
 2. **If not, is the air fine at some hour?** Then the sun is what blocks it: say when the UV drops, and say so when the air is expected to be bad by then anyway.
 3. **Otherwise the air is the problem**, and the answer is no.
 
-By default the line only judges the hours still ahead of you, because a window that already passed is not advice. `--whole-day` judges the whole day, including the morning you slept through.
+By default the line only judges the hours still ahead of you, because a window that already passed is not advice. `--whole-day` judges the whole day, including the morning you slept through. The `cleanest N hours` line above it follows the same rule, so the two never disagree: it reads `cleanest 3 hours left` by default and `cleanest 3 hours` with `--whole-day`.
 
 ## Cities
 
@@ -178,7 +178,7 @@ Coordinates can be copied from any map by right-clicking a point, in `lat,lon` o
 python -m unittest -v test_air
 ```
 
-The tests cover the average, the window search (including ties and a series shorter than the window), the worst hour, the comparison in both directions, the city table (27 entries, case-insensitive lookup, coordinates overriding a city name, the two rejected inputs), the two rules with their boundaries, the fit-window search, the Arabic clock and number formatting, and the three recommendation outcomes. They need no network.
+The tests cover the average, the window search (including ties and a series shorter than the window), the worst hour, the comparison in both directions, the city table (27 entries, case-insensitive lookup, coordinates overriding a city name, the two rejected inputs), the two rules with their boundaries, the fit-window search, the Arabic clock and number formatting, the three recommendation outcomes, a missing reading never counting as clean air, and the headline using only the hours left unless `--whole-day` is given. They need no network.
 
 ## Layout
 

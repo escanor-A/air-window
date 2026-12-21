@@ -158,13 +158,18 @@ def cleanest_window(rows, hours=3, key="pm2_5"):
     if hours < 1:
         raise ValueError("window length must be at least one hour")
     if len(rows) < hours:
-        return None, 0.0
-    best_index = 0
+        return None, None
+    best_index = None
     best_value = None
     for start in range(len(rows) - hours + 1):
-        block = mean([row[key] for row in rows[start:start + hours]])
+        values = [row[key] for row in rows[start:start + hours]]
+        if any(value is None for value in values):
+            continue  # a block with a hole in it is not a block
+        block = mean(values)
         if best_value is None or block < best_value:
             best_index, best_value = start, block
+    if best_index is None:
+        return None, None
     return rows[best_index]["time"], best_value
 ```
 
@@ -177,9 +182,10 @@ def cleanest_window(rows, hours=3, key="pm2_5"):
 
 ```python
 def worst_hour(rows, key="pm2_5"):
-    if not rows:
-        return None, 0.0
-    worst = max(rows, key=lambda row: row[key])
+    known = [row for row in rows if row.get(key) is not None]
+    if not known:
+        return None, None
+    worst = max(known, key=lambda row: row[key])
     return worst["time"], worst[key]
 
 

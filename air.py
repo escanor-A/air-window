@@ -125,9 +125,9 @@ def hourly_series(lat, lon, past_days=7, forecast_days=2):
         rows.append(
             {
                 "time": stamp,
-                "pm2_5": pm25 if pm25 is not None else 0.0,
-                "pm10": pm10 if pm10 is not None else 0.0,
-                "dust": dust if dust is not None else 0.0,
+                "pm2_5": pm25,
+                "pm10": pm10,
+                "dust": dust,
             }
         )
     return rows
@@ -187,6 +187,18 @@ def mean(values):
     return sum(values) / len(values) if values else 0.0
 
 
+def mean_known(values):
+    """Average of the readings that exist, or None when none do."""
+    known = [value for value in values if value is not None]
+    return sum(known) / len(known) if known else None
+
+
+def max_known(values):
+    """Largest reading that exists, or None when none do."""
+    known = [value for value in values if value is not None]
+    return max(known) if known else None
+
+
 def cleanest_window(rows, hours=3, key="pm2_5"):
     """The consecutive block of `hours` with the lowest average, as (start, mean).
 
@@ -195,34 +207,52 @@ def cleanest_window(rows, hours=3, key="pm2_5"):
     if hours < 1:
         raise ValueError("window length must be at least one hour")
     if len(rows) < hours:
-        return None, 0.0
-    best_index = 0
+        return None, None
+    best_index = None
     best_value = None
     for start in range(len(rows) - hours + 1):
-        block = mean([row[key] for row in rows[start:start + hours]])
+        values = [row[key] for row in rows[start:start + hours]]
+        if any(value is None for value in values):
+            continue  # a block with a hole in it is not a block
+        block = mean(values)
         if best_value is None or block < best_value:
             best_index, best_value = start, block
+    if best_index is None:
+        return None, None
     return rows[best_index]["time"], best_value
 
 
 def worst_hour(rows, key="pm2_5"):
     """The single dirtiest hour, as (time, value)."""
-    if not rows:
-        return None, 0.0
-    worst = max(rows, key=lambda row: row[key])
+    known = [row for row in rows if row.get(key) is not None]
+    if not known:
+        return None, None
+    worst = max(known, key=lambda row: row[key])
     return worst["time"], worst[key]
 
 
 def comparison(today_value, baseline_value):
-    """How far today sits from a baseline, as a percentage. None when the baseline is zero."""
-    if baseline_value <= 0:
+    """How far today sits from a baseline, as a percentage.
+
+    None when either side is unknown or the baseline is zero, so a gap in the
+    data never turns into a percentage.
+    """
+    if today_value is None or baseline_value is None or baseline_value <= 0:
         return None
     return (today_value - baseline_value) / baseline_value * 100.0
 
 
 def air_ok(row, pm25_max, pm10_max):
-    """True when both particle readings are at or under their limits."""
-    return row["pm2_5"] <= pm25_max and row["pm10"] <= pm10_max
+    """True when both particle readings are present and at or under their limits.
+
+    A missing reading is not clean air: an hour the model has no number for
+    never passes, the same way a missing UV reading never passes sun_ok.
+    """
+    pm25 = row.get("pm2_5")
+    pm10 = row.get("pm10")
+    if pm25 is None or pm10 is None:
+        return False
+    return pm25 <= pm25_max and pm10 <= pm10_max
 
 
 def sun_ok(row, uv_max):
@@ -263,6 +293,21 @@ def best_block(rows, length, pm25_max, pm10_max, uv_max):
     if best is None:
         return None, None
     return best[1], best[2]
+
+
+def rounded(value):
+    """One decimal for JSON, or None when there is no reading."""
+    return None if value is None else round(value, 1)
+
+
+def ug(value):
+    """A particle reading for the console, or a dash when there is none."""
+    return "-" if value is None else "{:.1f} ug/m3".format(value)
+
+
+def num(value):
+    """A reading with one decimal, or a dash when there is none."""
+    return "-" if value is None else "{:.1f}".format(value)
 
 
 def ar_number(value):
@@ -448,10 +493,12 @@ def main():
         current_hour = now[:13] + ":00"
         candidates = [row for row in today_rows if row["time"] >= current_hour]
 
-    window_start, window_value = cleanest_window(today_rows, args.hours)
+    # In the default mode the headline must not point at hours that are gone.
+    window_rows = today_rows if whole_day else candidates
+    window_start, window_value = cleanest_window(window_rows, args.hours)
     worst_time, worst_value = worst_hour(today_rows)
-    today_mean = mean([row["pm2_5"] for row in today_rows])
-    baseline = mean([row["pm2_5"] for row in earlier]) if earlier else 0.0
+    today_mean = mean_known([row["pm2_5"] for row in today_rows])
+    baseline = mean_known([row["pm2_5"] for row in earlier]) if earlier else None
     change = comparison(today_mean, baseline)
     verdict = recommend(
         candidates, args.hours, args.pm25_max, args.pm10_max, args.uv_max,
@@ -465,14 +512,15 @@ def main():
         "date": today,
         "window_hours": args.hours,
         "cleanest_window_start": window_start,
-        "cleanest_window_pm2_5": round(window_value, 1),
+        "cleanest_window_pm2_5": None if window_value is None else round(window_value, 1),
+        "cleanest_window_scope": "day" if whole_day else "rest",
         "worst_hour": worst_time,
-        "worst_hour_pm2_5": round(worst_value, 1),
-        "today_mean_pm2_5": round(today_mean, 1),
-        "previous_days_mean_pm2_5": round(baseline, 1),
+        "worst_hour_pm2_5": None if worst_value is None else round(worst_value, 1),
+        "today_mean_pm2_5": None if today_mean is None else round(today_mean, 1),
+        "previous_days_mean_pm2_5": None if baseline is None else round(baseline, 1),
         "change_percent": None if change is None else round(change, 1),
-        "today_max_pm10": round(max(row["pm10"] for row in today_rows), 1),
-        "today_max_dust": round(max(row["dust"] for row in today_rows), 1),
+        "today_max_pm10": rounded(max_known([row["pm10"] for row in today_rows])),
+        "today_max_dust": rounded(max_known([row["dust"] for row in today_rows])),
         "sunrise": sun["sunrise"],
         "sunset": sun["sunset"],
         "recommendation": verdict,
@@ -508,14 +556,16 @@ def main():
     print()
     print("  " + verdict["line"])
     print()
-    print("  cleanest {} hours   from {}   average {:.1f} ug/m3".format(
-        args.hours, (window_start or "")[11:16], window_value))
-    print("  worst hour          {}      {:.1f} ug/m3".format((worst_time or "")[11:16], worst_value))
-    print("  today on average    {:.1f} ug/m3".format(today_mean))
+    window_label = "cleanest {} hours".format(args.hours) if whole_day \
+        else "cleanest {} hours left".format(args.hours)
+    print("  {:<22}from {}   average {}".format(
+        window_label, (window_start or "--:--")[11:16], ug(window_value)))
+    print("  worst hour          {}      {}".format((worst_time or "--:--")[11:16], ug(worst_value)))
+    print("  today on average    {}".format(ug(today_mean)))
     if change is not None:
-        print("  the week before     {:.1f} ug/m3  (today is {:+.0f}%)".format(baseline, change))
-    print("  worst PM10 {:.1f} ug/m3, worst dust {:.1f} ug/m3".format(
-        result["today_max_pm10"], result["today_max_dust"]))
+        print("  the week before     {}  (today is {:+.0f}%)".format(ug(baseline), change))
+    print("  worst PM10 {}, worst dust {}".format(
+        ug(result["today_max_pm10"]), ug(result["today_max_dust"])))
     print("  sunrise {}   sunset {}".format((sun["sunrise"] or "?")[11:16], (sun["sunset"] or "?")[11:16]))
     print("  rules: PM2.5 <= {} ug/m3, PM10 <= {} ug/m3, UV <= {}".format(
         args.pm25_max, args.pm10_max, args.uv_max))
@@ -523,8 +573,9 @@ def main():
     print("Hourly, every third hour:")
     for row in today_rows[::3]:
         temperature = "-" if row["temperature"] is None else "{:.0f}".format(row["temperature"])
-        print("  {:<6} PM2.5 {:>6.1f}  PM10 {:>6.1f}  UV {:>4.1f}  {:>4} C".format(
-            row["time"][11:16], row["pm2_5"], row["pm10"], row["uv"] or 0.0, temperature))
+        print("  {:<6} PM2.5 {:>6}  PM10 {:>6}  UV {:>4}  {:>4} C".format(
+            row["time"][11:16], num(row["pm2_5"]), num(row["pm10"]),
+            num(row["uv"]), temperature))
     print()
     print("A model forecast for a grid cell, not a measurement at your window.")
     print("The thresholds are the author's estimates, not a health standard or medical advice.")
